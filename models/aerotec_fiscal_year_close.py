@@ -232,30 +232,14 @@ class AerotecFiscalYearClose(models.Model):
 
         move_lines = []
         total_balance = 0.0
-        for account, balance in balances.items():
-            if abs(balance) < 0.01:
-                continue
+        for account, (balance, amount_currency) in balances.items():
             total_balance += balance
-            if balance > 0:
-                # Saldo deudor (típico egresos): acreditar para zerizar
-                move_lines.append(
-                    {
-                        "account_id": account.id,
-                        "name": _("Cierre de resultados - %s") % account.code,
-                        "debit": 0.0,
-                        "credit": balance,
-                    }
-                )
-            else:
-                # Saldo acreedor (típico ingresos): debitar para zerizar
-                move_lines.append(
-                    {
-                        "account_id": account.id,
-                        "name": _("Cierre de resultados - %s") % account.code,
-                        "debit": -balance,
-                        "credit": 0.0,
-                    }
-                )
+            move_lines += self._prepare_zeroing_lines(
+                account,
+                balance,
+                amount_currency,
+                _("Cierre de resultados - %s") % account.code,
+            )
 
         # Contrapartida en la cuenta Resultados del Ejercicio
         # total_balance < 0 → ganancia → credit al resultado
@@ -311,29 +295,13 @@ class AerotecFiscalYearClose(models.Model):
         )
 
         move_lines = []
-        for account, balance in balances.items():
-            if abs(balance) < 0.01:
-                continue
-            if balance > 0:
-                # Saldo deudor (activos): acreditar para zerizar
-                move_lines.append(
-                    {
-                        "account_id": account.id,
-                        "name": _("Refundición de balance - %s") % account.code,
-                        "debit": 0.0,
-                        "credit": balance,
-                    }
-                )
-            else:
-                # Saldo acreedor (pasivos, patrimonio): debitar para zerizar
-                move_lines.append(
-                    {
-                        "account_id": account.id,
-                        "name": _("Refundición de balance - %s") % account.code,
-                        "debit": -balance,
-                        "credit": 0.0,
-                    }
-                )
+        for account, (balance, amount_currency) in balances.items():
+            move_lines += self._prepare_zeroing_lines(
+                account,
+                balance,
+                amount_currency,
+                _("Refundición de balance - %s") % account.code,
+            )
 
         if not move_lines:
             _logger.warning(
@@ -371,15 +339,19 @@ class AerotecFiscalYearClose(models.Model):
         opening_date = self.date_to + timedelta(days=1)
         opening_lines = []
         for line in self.balance_move_id.line_ids:
-            opening_lines.append(
-                {
-                    "account_id": line.account_id.id,
-                    "name": _("Apertura de ejercicio - %s") % line.account_id.code,
-                    # Invertir débito/crédito respecto al asiento de cierre
-                    "debit": line.credit,
-                    "credit": line.debit,
-                }
-            )
+            vals = {
+                "account_id": line.account_id.id,
+                "name": _("Apertura de ejercicio - %s") % line.account_id.code,
+                # Invertir débito/crédito respecto al asiento de cierre
+                "debit": line.credit,
+                "credit": line.debit,
+            }
+            if line.currency_id != line.company_currency_id:
+                # Cuentas en moneda extranjera: reabrir también el saldo
+                # en la moneda secundaria.
+                vals["currency_id"] = line.currency_id.id
+                vals["amount_currency"] = -line.amount_currency
+            opening_lines.append(vals)
 
         if not opening_lines:
             return
@@ -522,8 +494,12 @@ class AerotecFiscalYearClose(models.Model):
 
     def _get_account_balances_by_type(self, account_types, date_from, date_to):
         """
-        Retorna un dict {account_record: balance} para las cuentas cuyo
-        account_type esté incluido en account_types.
+        Retorna un dict {account_record: (balance, amount_currency)} para las
+        cuentas cuyo account_type esté incluido en account_types.
+        ``amount_currency`` sólo es relevante para cuentas con moneda
+        secundaria (``account.currency_id`` distinta de la de la empresa):
+        Odoo exige que todo apunte en esas cuentas lleve esa moneda, así que
+        hay que saldarlas también en moneda extranjera. Para el resto vale 0.
         Si date_from es None, acumula desde el inicio de la historia contable.
         """
         domain = [
@@ -541,15 +517,72 @@ class AerotecFiscalYearClose(models.Model):
             ._read_group(
                 domain=domain,
                 groupby=["account_id"],
-                aggregates=["debit:sum", "credit:sum"],
+                aggregates=["debit:sum", "credit:sum", "amount_currency:sum"],
             )
         )
+        company_currency = self.company_id.currency_id
         result = {}
-        for account, debit_sum, credit_sum in groups:
+        for account, debit_sum, credit_sum, amount_currency_sum in groups:
             balance = (debit_sum or 0.0) - (credit_sum or 0.0)
-            if abs(balance) >= 0.01:
-                result[account] = balance
+            amount_currency = 0.0
+            if self._is_foreign_currency_account(account):
+                amount_currency = account.currency_id.round(amount_currency_sum or 0.0)
+            if abs(balance) >= 0.01 or amount_currency:
+                result[account] = (company_currency.round(balance), amount_currency)
         return result
+
+    def _is_foreign_currency_account(self, account):
+        return bool(account.currency_id) and account.currency_id != self.company_id.currency_id
+
+    def _prepare_zeroing_lines(self, account, balance, amount_currency, name):
+        """
+        Devuelve los vals de apunte(s) que llevan a cero ``account``.
+
+        Para cuentas sin moneda secundaria es un único apunte en moneda de la
+        empresa. Para cuentas con moneda secundaria (p.ej. Caja/Banco en USD)
+        el apunte debe llevar ``currency_id`` = moneda de la cuenta (si no,
+        Odoo rechaza con "La cuenta seleccionada en su asiento contable obliga
+        a que proporcione una moneda secundaria") y ``amount_currency`` para
+        saldar también la moneda extranjera.
+
+        La restricción SQL ``check_amount_currency_balance_sign`` exige que
+        balance y amount_currency tengan el mismo signo; si el saldo en pesos
+        y el saldo en moneda extranjera tienen signos opuestos (o uno de los
+        dos es cero) se separa en dos apuntes: uno sólo pesos y otro sólo
+        moneda extranjera.
+        """
+        company_currency = self.company_id.currency_id
+
+        def _vals(bal, amount_cur=None):
+            vals = {
+                "account_id": account.id,
+                "name": name,
+                # Saldo deudor → acreditar; saldo acreedor → debitar
+                "debit": -bal if bal < 0 else 0.0,
+                "credit": bal if bal > 0 else 0.0,
+            }
+            if amount_cur is not None:
+                vals["currency_id"] = account.currency_id.id
+                vals["amount_currency"] = -amount_cur
+            return vals
+
+        if not self._is_foreign_currency_account(account):
+            if company_currency.is_zero(balance):
+                return []
+            return [_vals(balance)]
+
+        bal_zero = company_currency.is_zero(balance)
+        cur_zero = account.currency_id.is_zero(amount_currency)
+        if bal_zero and cur_zero:
+            return []
+        if not bal_zero and not cur_zero and (balance > 0) == (amount_currency > 0):
+            return [_vals(balance, amount_currency)]
+        lines = []
+        if not bal_zero:
+            lines.append(_vals(balance, 0.0))
+        if not cur_zero:
+            lines.append(_vals(0.0, amount_currency))
+        return lines
 
     def _create_and_post_move(self, date, ref, lines):
         """Crea y postea un asiento contable, devuelve el record."""
